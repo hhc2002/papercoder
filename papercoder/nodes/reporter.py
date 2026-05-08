@@ -11,6 +11,7 @@ from langchain_core.messages import SystemMessage, HumanMessage
 from ..state import PaperCoderState
 from ..llm_factory import get_llm
 from ..memory.long_term import get_memory
+from ..eval.metrics import run_all_metrics
 
 
 REPORTER_SYSTEM = """你是一位技术写作专家，输出详尽、结构化的论文精读报告，使用 Markdown 格式。
@@ -96,6 +97,14 @@ def reporter_node(state: PaperCoderState) -> dict:
     # ── 整理代码（提取纯 Python，去除 markdown 包裹）──────────────
     code_output = f"# PaperCoder — {query}\n\n{_extract_python_code(code_draft)}"
 
+    # ── 自动评估指标 ──────────────────────────────────────────────
+    metrics = run_all_metrics(
+        query=query,
+        code=_extract_python_code(code_draft),
+        diagram=diagram,
+        algo_description=algo_description,
+    )
+
     # ── 构建最终三件套 ────────────────────────────────────────────
     final_output = {
         "text_review": text_review,
@@ -105,6 +114,7 @@ def reporter_node(state: PaperCoderState) -> dict:
         "metadata": {
             "query": query,
             "score": score,
+            "metrics": metrics,
         }
     }
 

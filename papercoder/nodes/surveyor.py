@@ -3,6 +3,7 @@ Surveyor Node — 多论文调研综述模式
 输入：研究主题 或 基础论文
 输出：对比表格 + 各论文摘要卡 + 领域综述
 """
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from langchain_core.messages import SystemMessage, HumanMessage
 
 from ..state import PaperCoderState
@@ -10,6 +11,10 @@ from ..llm_factory import get_llm
 from ..tools.arxiv_tool import arxiv_tool
 from ..tools.semantic_scholar import semantic_scholar_tool
 from ..memory.long_term import get_memory
+
+
+EXPAND_SYSTEM = """你是一位学术检索专家。将用户的研究主题展开为 3-5 个更具体的检索关键词（英文），
+用于在 arXiv 和 Semantic Scholar 上搜索。每行一个关键词，不要编号或解释。"""
 
 
 # ── Step 1: 发现相关论文 ──────────────────────────────────────────
@@ -97,15 +102,24 @@ SURVEY_HUMAN = """研究主题：{query}
 def surveyor_node(state: PaperCoderState) -> dict:
     """
     Surveyor Node — 多论文调研模式
-    不生成代码，专注于文献发现和横向对比分析
+    三种子模式：
+      - topic:    开放主题自动发现（关键词扩展 + 并行检索 + LLM 筛选）
+      - followup: 以 base_paper 为锚点找衍生工作（关键词扩展 + base 注入）
+      - curated:  用户指定论文清单，跳过发现直接做对比分析
+    不生成代码，专注于文献发现和横向对比分析。
     """
     query = state.get("query", "")
-    survey_type = state.get("survey_type", "topic")  # "topic" | "followup"
+    survey_type = state.get("survey_type", "topic")  # "topic" | "followup" | "curated"
     base_paper = state.get("base_paper", "")
+    explicit_papers = state.get("explicit_papers", []) or []
     memory_context = state.get("memory_context", "")
     retrieved_docs = state.get("retrieved_docs", [])
 
+    is_curated = survey_type == "curated" and explicit_papers
+
     print(f"\n[Surveyor] 开始多论文调研 | 主题: {query[:60]} | 类型: {survey_type}")
+    if is_curated:
+        print(f"[Surveyor] curated 模式 | {len(explicit_papers)} 篇指定论文")
 
     llm = get_llm()
 
@@ -117,39 +131,94 @@ def surveyor_node(state: PaperCoderState) -> dict:
     if existing:
         search_results.append(existing)
 
-    # 针对 followup 模式：用 Semantic Scholar 找引用论文
-    if survey_type == "followup" and base_paper:
-        print(f"[Surveyor] 查找 '{base_paper}' 的后续工作...")
+    # rag/ 里有本地论文则检索，复用之前处理过的相关文章
+    from ..tools.local_rag import local_rag_tool, RAG_DIR
+    if RAG_DIR.exists() and list(RAG_DIR.glob("*.pdf")):
+        print("[Surveyor] 检索本地 rag/ 论文...")
         try:
-            s2_result = semantic_scholar_tool.invoke(f"{base_paper} optimization improvement")
-            search_results.append(s2_result)
+            rag_result = local_rag_tool.invoke(query)
+            if "无本地 PDF" not in rag_result and "索引构建失败" not in rag_result:
+                search_results.append(rag_result)
         except Exception as e:
-            print(f"[Surveyor] S2 检索失败: {e}")
+            print(f"[Surveyor] 本地RAG检索失败: {e}")
 
-    # 补充 arXiv 检索
-    try:
-        arxiv_result = arxiv_tool.invoke(query)
-        search_results.append(arxiv_result[:2000])
-    except Exception as e:
-        print(f"[Surveyor] arXiv 检索失败: {e}")
+    if is_curated:
+        # ── Curated 路径：按清单逐篇抓 metadata，跳过关键词扩展 ──
+        print("[Surveyor] 按指定清单并行检索每篇论文...")
 
-    all_search = "\n\n---\n\n".join(search_results)[:5000]
+        def _fetch_one(p: str) -> str:
+            try:
+                return f"【{p}】\n{arxiv_tool.invoke(p)[:2000]}"
+            except Exception as e:
+                return f"【{p}】\n[检索失败: {e}]"
 
-    # ── Step 2: 发现并整理论文列表 ───────────────────────────────
-    print("[Surveyor] 整理论文列表...")
-    try:
-        discover_resp = llm.bind(max_output_tokens=2048).invoke([
-            SystemMessage(content=DISCOVER_SYSTEM),
-            HumanMessage(content=DISCOVER_HUMAN.format(
-                query=query,
-                survey_type=survey_type,
-                search_results=all_search,
-            )),
-        ])
-        paper_list = discover_resp.content
-    except Exception as e:
-        print(f"[Surveyor] 论文列表生成失败: {e}")
-        paper_list = all_search[:2000]
+        curated_blocks = []
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = {pool.submit(_fetch_one, p): p for p in explicit_papers}
+            for future in as_completed(futures):
+                curated_blocks.append(future.result())
+
+        search_results.extend(curated_blocks)
+
+        # 直接把清单格式化为 paper_list，跳过 DISCOVER LLM 调用
+        lines = [f"用户指定的 {len(explicit_papers)} 篇论文：\n"]
+        for i, p in enumerate(explicit_papers, 1):
+            lines.append(f"### {i}. {p}")
+        paper_list = "\n".join(lines) + "\n\n检索到的元数据：\n\n" + "\n\n".join(curated_blocks)
+        paper_list = paper_list[:6000]
+
+    else:
+        # ── Topic / Followup 路径：关键词扩展 + 并行检索 + LLM 筛选 ──
+        print("[Surveyor] 展开检索关键词...")
+        try:
+            expand_resp = llm.invoke([
+                SystemMessage(content=EXPAND_SYSTEM),
+                HumanMessage(content=query),
+            ])
+            keywords = [k.strip() for k in expand_resp.content.strip().splitlines() if k.strip()]
+        except Exception:
+            keywords = [query]
+
+        if base_paper and base_paper not in keywords:
+            keywords.insert(0, base_paper)
+
+        print(f"[Surveyor] 检索关键词: {keywords}")
+
+        # 并行搜索所有关键词（arXiv + S2）
+        def _search(kw: str) -> list[str]:
+            results = []
+            try:
+                results.append(arxiv_tool.invoke(kw)[:1500])
+            except Exception:
+                pass
+            try:
+                results.append(semantic_scholar_tool.invoke(kw)[:1500])
+            except Exception:
+                pass
+            return results
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = {pool.submit(_search, kw): kw for kw in keywords}
+            for future in as_completed(futures):
+                search_results.extend(future.result())
+
+        all_search = "\n\n---\n\n".join(search_results)[:8000]
+
+        # ── Step 2: 发现并整理论文列表 ───────────────────────────────
+        print("[Surveyor] 整理论文列表...")
+        try:
+            discover_resp = llm.bind(max_output_tokens=2048).invoke([
+                SystemMessage(content=DISCOVER_SYSTEM),
+                HumanMessage(content=DISCOVER_HUMAN.format(
+                    query=query,
+                    survey_type=survey_type,
+                    search_results=all_search,
+                )),
+            ])
+            paper_list = discover_resp.content
+        except Exception as e:
+            print(f"[Surveyor] 论文列表生成失败: {e}")
+            paper_list = all_search[:2000]
 
     # ── Step 3: 逐篇分析 ─────────────────────────────────────────
     print("[Surveyor] 逐篇分析...")
@@ -168,12 +237,17 @@ def surveyor_node(state: PaperCoderState) -> dict:
 
     # ── Step 4: 生成完整综述 ──────────────────────────────────────
     print("[Surveyor] 生成综述报告...")
+    survey_type_label = {
+        "followup": "跟进研究/优化工作",
+        "curated": "指定论文精选对比",
+        "topic": "领域综述",
+    }.get(survey_type, "领域综述")
     try:
         survey_resp = llm.bind(max_output_tokens=4096).invoke([
             SystemMessage(content=SURVEY_SYSTEM),
             HumanMessage(content=SURVEY_HUMAN.format(
                 query=query,
-                survey_type="跟进研究/优化工作" if survey_type == "followup" else "领域综述",
+                survey_type=survey_type_label,
                 paper_list=paper_list[:2000],
                 paper_analyses=paper_analyses[:2000],
                 memory_context=memory_context or "无",

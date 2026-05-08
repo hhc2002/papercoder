@@ -45,11 +45,29 @@ class LongTermMemory:
 
     # ── 写入 ──────────────────────────────────────────────────────
 
-    def save(self, query: str, summary: str, code_snippet: str = ""):
+    def save(self, query: str, summary: str, code_snippet: str = "", dedup_threshold: float = 0.92):
+        """
+        写入记忆。联合向量化 query + summary 语义，再做余弦相似度 upsert 去重：
+        近重复（score > dedup_threshold）时只更新 payload，不新增向量。
+        """
         record = {"query": query, "summary": summary, "code": code_snippet}
 
         if self._available:
-            embedding = self._encode(query)
+            text_to_embed = f"{query}\n\n{summary[:500]}"
+            embedding = self._encode(text_to_embed)
+
+            if self._index.ntotal > 0:
+                scores, ids = self._index.search(
+                    np.array([embedding], dtype=np.float32), 1
+                )
+                hit_score = float(scores[0][0])
+                hit_id = int(ids[0][0])
+                if hit_score > dedup_threshold and 0 <= hit_id < len(self.records):
+                    self.records[hit_id] = record
+                    self._persist()
+                    print(f"[Memory] upsert 命中（相似度 {hit_score:.3f}），已更新记录 #{hit_id}")
+                    return
+
             self._index.add(np.array([embedding], dtype=np.float32))
 
         self.records.append(record)
@@ -57,26 +75,32 @@ class LongTermMemory:
 
     # ── 检索 ──────────────────────────────────────────────────────
 
-    def search(self, query: str, top_k: int = 3) -> str:
+    def search(self, query: str, top_k: int = 3, threshold: float = 0.65) -> str:
         if not self.records:
             return ""
 
         if self._available:
             embedding = self._encode(query)
-            _, indices = self._index.search(
+            scores, indices = self._index.search(
                 np.array([embedding], dtype=np.float32), min(top_k, len(self.records))
             )
-            hits = [self.records[i] for i in indices[0] if 0 <= i < len(self.records)]
+            hits = [
+                (self.records[i], float(scores[0][j]))
+                for j, i in enumerate(indices[0])
+                if 0 <= i < len(self.records) and float(scores[0][j]) >= threshold
+            ]
         else:
-            # 简单关键词回退
-            hits = [r for r in self.records if any(w in r["query"] for w in query.split())][:top_k]
+            hits = [
+                (r, 1.0) for r in self.records
+                if any(w in r["query"] for w in query.split())
+            ][:top_k]
 
         if not hits:
             return ""
 
         lines = ["【历史研究记录】"]
-        for r in hits:
-            lines.append(f"- 论文：{r['query']}\n  结论：{r['summary'][:300]}")
+        for r, score in hits:
+            lines.append(f"- 论文：{r['query']}（相似度 {score:.2f}）\n  结论：{r['summary'][:300]}")
         return "\n".join(lines)
 
     # ── 内部 ──────────────────────────────────────────────────────

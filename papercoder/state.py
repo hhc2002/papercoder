@@ -38,8 +38,9 @@ class PaperCoderState(TypedDict, total=False):
     iteration: int                    # 当前迭代次数（Circuit Breaker）
 
     # ── Survey 模式专用 ──────────────────────────────────────────
-    survey_type: Optional[str]        # "topic" | "followup"
+    survey_type: Optional[str]        # "topic" | "followup" | "curated"
     base_paper: Optional[str]         # followup 模式的基础论文名
+    explicit_papers: List[str]        # curated 模式指定的论文清单（标题或 arxiv ID）
 
     # ── Reporter 输出 ─────────────────────────────────────────────
     final_output: dict                # 最终三件套：{text_review, diagram, code}
