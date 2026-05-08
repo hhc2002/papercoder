@@ -38,3 +38,4 @@ papers/
 *.code-workspace
 方案_v3.md
 方案_v4.md
+agent_runtime_design.md
