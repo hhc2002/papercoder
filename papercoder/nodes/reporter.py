@@ -60,6 +60,7 @@ def reporter_node(state: PaperCoderState) -> dict:
     algo_description = state.get("algo_description", "")
     pseudocode = state.get("pseudocode", "")
     code_draft = state.get("code_draft", "")
+    code_verification = state.get("code_verification", {})
     diagram = state.get("diagram", "")
     github_refs = state.get("github_refs", [])
     score = state.get("score", 0.0)
@@ -114,6 +115,7 @@ def reporter_node(state: PaperCoderState) -> dict:
         "metadata": {
             "query": query,
             "score": score,
+            "code_verification": code_verification,
             "metrics": metrics,
         }
     }

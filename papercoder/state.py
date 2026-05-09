@@ -28,6 +28,7 @@ class PaperCoderState(TypedDict, total=False):
     algo_description: str             # 提取的算法描述
     pseudocode: str                   # 提取的伪代码
     code_draft: str                   # 生成的 Python 代码骨架
+    code_verification: dict           # Coder 内部 runtime loop 验证结果
     diagram: str                      # Mermaid 流程图
     github_refs: List[dict]           # GitHub 开源实现引用
 

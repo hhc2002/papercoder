@@ -25,7 +25,7 @@ REVIEWER_SYSTEM = """你是一位严格的技术评审专家，负责评估论�
 
 评分维度（各0-10分）：
 1. **算法理解准确性**：提取的算法描述是否忠实于原论文意图，关键步骤是否完整
-2. **代码骨架质量**：代码结构是否合理、类型注解是否完整、TODO 标注是否清晰，能否作为实现起点
+2. **代码骨架质量**：代码结构是否合理、类型注解是否完整、TODO 标注是否清晰，能否作为实现起点；若代码验证结果未通过，代码质量原则上不超过5分
 3. **流程图逻辑性**：Mermaid 流程图是否准确反映算法执行流程，节点和边是否合理
 
 综合评分 = 各维度加权平均（准确性×0.40 + 代码×0.35 + 流程图×0.25）
@@ -49,6 +49,9 @@ REVIEWER_HUMAN = """论文主题：{query}
 == 生成的代码骨架 ==
 {code_draft}
 
+== 代码验证结果 ==
+{code_verification}
+
 == Mermaid 流程图 ==
 {diagram}
 
@@ -64,6 +67,7 @@ def reviewer_node(state: PaperCoderState) -> dict:
     algo_description = state.get("algo_description", "")
     pseudocode = state.get("pseudocode", "")
     code_draft = state.get("code_draft", "")
+    code_verification = state.get("code_verification", {})
     diagram = state.get("diagram", "")
     iteration = state.get("iteration", 0)
 
@@ -80,6 +84,7 @@ def reviewer_node(state: PaperCoderState) -> dict:
                 algo_description=algo_description[:1500],
                 pseudocode=pseudocode[:1000],
                 code_draft=code_draft[:2000],
+                code_verification=json.dumps(code_verification, ensure_ascii=False)[:1200],
                 diagram=diagram[:800],
             )),
         ])

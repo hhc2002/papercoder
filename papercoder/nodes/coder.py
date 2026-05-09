@@ -1,10 +1,12 @@
 """
 Coder Node — 算法提取 + 代码生成
 1. 两阶段 PDF 解析（Marker + 视觉LLM）
-2. Python 代码骨架生成
+2. Python 代码骨架生成 + 可运行性验证修复 loop
 3. Mermaid 流程图生成（结构化生成，稳定可靠）
 4. GitHub 开源实现检索
 """
+import json
+import os
 import re
 from typing import Literal
 from pydantic import BaseModel, Field
@@ -12,6 +14,7 @@ from langchain_core.messages import SystemMessage, HumanMessage
 
 from ..state import PaperCoderState
 from ..llm_factory import get_llm, get_vision_llm
+from ..eval.metrics import check_code_syntax, run_code_smoke_test
 from ..tools.paper_parser import parse_paper
 from ..tools.github_mcp import github_search_tool
 
@@ -99,6 +102,34 @@ CODE_GEN_HUMAN = """论文标题/主题：{query}
 
 请生成完整的 Python 代码骨架。"""
 
+CODE_REPAIR_SYSTEM = """你是一位资深 Python 算法工程师。你的任务是修复一段论文算法代码的可运行性问题。
+
+修复要求：
+1. 优先修复语法错误、import 错误、明显的初始化/forward shape 错误
+2. 保留论文算法的核心类、函数、数据结构和注释，不要把实现退化成空壳
+3. 不要删除必要的类型注解和 docstring
+4. 如果依赖缺失，保留合理 import，并在文件顶部用 # pip install xxx 标注
+5. 只输出修复后的完整 Python 代码，不要输出 markdown 代码块、解释、前言或总结。"""
+
+CODE_REPAIR_HUMAN = """论文标题/主题：{query}
+
+算法描述：
+{algo_description}
+
+伪代码：
+{pseudocode}
+
+原始 Reviewer 反馈：
+{feedback}
+
+当前代码：
+{code}
+
+验证失败信息：
+{verification}
+
+请根据验证失败信息修复代码，使其至少通过语法检查，并尽量通过最小 smoke test。"""
+
 DIAGRAM_STRUCTURED_SYSTEM = """你是一位技术可视化工程师。根据算法描述提取核心步骤，输出用于生成 Mermaid 流程图的结构化数据。
 
 规则：
@@ -138,6 +169,151 @@ ALGO_EXTRACT_HUMAN = """论文标题/主题：{query}
 
 [伪代码]
 ..."""
+
+
+def _extract_python_code(code_draft: str) -> str:
+    """提取纯 Python 代码，避免验证 markdown 包裹文本。"""
+    match = re.search(r'```python\s*(.*?)\s*```', code_draft, re.DOTALL)
+    if match:
+        return match.group(1).strip()
+    match = re.search(r'```\s*(.*?)\s*```', code_draft, re.DOTALL)
+    if match:
+        return match.group(1).strip()
+
+    lines = code_draft.strip().splitlines()
+    start = 0
+    for i, line in enumerate(lines):
+        if line.strip().startswith(("import ", "from ", "def ", "class ", "#", "@")):
+            start = i
+            break
+    result_lines = lines[start:]
+    while result_lines and result_lines[-1].strip() in ("```", "```python", "```py"):
+        result_lines.pop()
+    return "\n".join(result_lines).strip()
+
+
+def _bool_env(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _verify_code(code: str, query: str) -> dict:
+    """
+    Coder 内部验证。
+    默认开启 smoke test；如果运行环境缺依赖，会把失败原因反馈给 repair loop。
+    """
+    syntax = check_code_syntax(code)
+    run_smoke = _bool_env("PAPERCODER_CODER_RUN_SMOKE", True)
+    timeout = int(os.getenv("PAPERCODER_CODER_SMOKE_TIMEOUT", "20"))
+    smoke = None
+
+    if syntax["syntax_ok"] and run_smoke:
+        smoke = run_code_smoke_test(code=code, query=query, timeout=timeout)
+
+    passed = syntax["syntax_ok"] and (not run_smoke or bool(smoke and smoke["runnable"]))
+    blocking_issues: list[str] = []
+    if not syntax["syntax_ok"]:
+        blocking_issues.append(f"syntax: {syntax['error']}")
+    elif run_smoke and smoke and not smoke["runnable"]:
+        blocking_issues.append(f"smoke: {smoke.get('error') or 'failed'}")
+
+    return {
+        "passed": passed,
+        "syntax": syntax,
+        "smoke_test_enabled": run_smoke,
+        "smoke_test": smoke,
+        "blocking_issues": blocking_issues,
+    }
+
+
+def _summarize_verification(verification: dict) -> str:
+    """压缩验证结果，避免把超长 stdout/stderr 全量塞回修复 prompt。"""
+    summary = {
+        "passed": verification.get("passed"),
+        "syntax": verification.get("syntax"),
+        "blocking_issues": verification.get("blocking_issues", []),
+        "smoke_test_enabled": verification.get("smoke_test_enabled"),
+    }
+    smoke = verification.get("smoke_test")
+    if smoke:
+        summary["smoke_test"] = {
+            "runnable": smoke.get("runnable"),
+            "exit_code": smoke.get("exit_code"),
+            "error": smoke.get("error"),
+            "stdout_tail": smoke.get("stdout", "")[-1000:],
+            "stderr_tail": smoke.get("stderr", "")[-1500:],
+        }
+    return json.dumps(summary, ensure_ascii=False, indent=2)
+
+
+def _code_runtime_loop(
+    *,
+    query: str,
+    code_draft: str,
+    algo_description: str,
+    pseudocode: str,
+    feedback: str,
+    llm,
+) -> tuple[str, dict]:
+    """
+    生成后验证修复 loop：
+    code -> verify -> repair -> verify，最多修复 N 轮。
+    """
+    max_repairs = int(os.getenv("PAPERCODER_CODER_MAX_REPAIRS", "2"))
+    code = _extract_python_code(code_draft)
+    attempts: list[dict] = []
+
+    for attempt in range(max_repairs + 1):
+        print(f"[CoderLoop] 验证代码可运行性 | attempt={attempt}/{max_repairs}")
+        verification = _verify_code(code, query)
+        attempts.append({
+            "attempt": attempt,
+            "verification": verification,
+        })
+
+        if verification["passed"]:
+            print("[CoderLoop] 验证通过")
+            return code, {
+                "passed": True,
+                "attempts": attempts,
+                "repairs_used": attempt,
+            }
+
+        print(f"[CoderLoop] 验证未通过: {verification['blocking_issues']}")
+        if attempt >= max_repairs:
+            break
+
+        try:
+            repair_llm = llm.bind(max_output_tokens=16384)
+            repair_response = repair_llm.invoke([
+                SystemMessage(content=CODE_REPAIR_SYSTEM),
+                HumanMessage(content=CODE_REPAIR_HUMAN.format(
+                    query=query,
+                    algo_description=algo_description[:2000],
+                    pseudocode=pseudocode[:1500],
+                    feedback=feedback[:800] or "无",
+                    code=code[:12000],
+                    verification=_summarize_verification(verification),
+                )),
+            ])
+            repaired = _extract_python_code(repair_response.content)
+            if repaired:
+                code = repaired
+            else:
+                print("[CoderLoop] 修复响应为空，停止修复")
+                break
+        except Exception as e:
+            print(f"[CoderLoop] 修复失败: {e}")
+            attempts[-1]["repair_error"] = str(e)
+            break
+
+    return code, {
+        "passed": False,
+        "attempts": attempts,
+        "repairs_used": max(0, len(attempts) - 1),
+    }
 
 
 def coder_node(state: PaperCoderState) -> dict:
@@ -223,6 +399,18 @@ def coder_node(state: PaperCoderState) -> dict:
         print(f"[Coder] 代码生成失败: {e}")
         code_draft = f"# 代码生成失败: {e}\n# 请检查 LLM 配置"
 
+    # ── Step 2b: 代码验证修复 loop ───────────────────────────────
+    print("[Coder] 进入代码验证修复 loop...")
+    verified_code, code_verification = _code_runtime_loop(
+        query=query,
+        code_draft=code_draft,
+        algo_description=algo_description,
+        pseudocode=pseudocode,
+        feedback=feedback,
+        llm=llm,
+    )
+    code_draft = verified_code
+
     # ── Step 3: 生成 Mermaid 流程图（结构化生成）────────────────────
     print("[Coder] 生成 Mermaid 流程图（结构化模式）...")
     try:
@@ -261,13 +449,18 @@ def coder_node(state: PaperCoderState) -> dict:
         print(f"[Coder] GitHub 检索失败: {e}")
         github_refs = [{"source": "github", "content": f"检索失败: {e}"}]
 
-    print(f"[Coder] 完成 | 代码: {len(code_draft)} 字符 | 流程图: {len(diagram)} 字符")
+    verify_status = "通过" if code_verification.get("passed") else "未通过"
+    print(
+        f"[Coder] 完成 | 代码: {len(code_draft)} 字符 | 流程图: {len(diagram)} 字符 "
+        f"| 代码验证: {verify_status}"
+    )
 
     return {
         "paper_content": paper_content,
         "algo_description": algo_description,
         "pseudocode": pseudocode,
         "code_draft": code_draft,
+        "code_verification": code_verification,
         "diagram": diagram,
         "github_refs": github_refs,
     }
